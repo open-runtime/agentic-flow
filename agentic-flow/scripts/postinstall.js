@@ -10,21 +10,29 @@
 import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+const require = createRequire(import.meta.url);
 
 const isWindows = process.platform === 'win32';
 
 function findAgentDBPath() {
-  const possiblePaths = [
+  const possiblePaths = [];
+
+  try {
+    possiblePaths.push(dirname(require.resolve('agentdb/package.json')));
+  } catch {}
+
+  possiblePaths.push(
     // npm install (local)
     join(__dirname, '..', 'node_modules', 'agentdb'),
     // npm install -g
     join(__dirname, '..', '..', 'agentdb'),
     // npx (parent directory)
-    join(__dirname, '..', '..', '..', 'agentdb')
-  ];
+    join(__dirname, '..', '..', '..', 'agentdb'),
+  );
 
   for (const path of possiblePaths) {
     if (existsSync(join(path, 'package.json'))) {
@@ -40,6 +48,21 @@ function findAgentDBPath() {
   return null;
 }
 
+function findControllerIndexPath(agentdbPath) {
+  const possiblePaths = [
+    join(agentdbPath, 'dist', 'controllers', 'index.js'),
+    join(agentdbPath, 'dist', 'src', 'controllers', 'index.js'),
+  ];
+
+  for (const path of possiblePaths) {
+    if (existsSync(path)) {
+      return path;
+    }
+  }
+
+  return null;
+}
+
 function applyPatch() {
   console.log('[agentic-flow] Checking AgentDB installation...');
 
@@ -49,21 +72,14 @@ function applyPatch() {
     return;
   }
 
-  const controllerIndexPath = join(agentdbPath, 'dist', 'controllers', 'index.js');
-  if (!existsSync(controllerIndexPath)) {
+  const controllerIndexPath = findControllerIndexPath(agentdbPath);
+  if (!controllerIndexPath) {
     console.log('[agentic-flow] ⚠️  AgentDB controllers not found');
     return;
   }
 
   let content = readFileSync(controllerIndexPath, 'utf8');
 
-  // Check if already patched
-  if (content.includes("from './ReflexionMemory.js'")) {
-    console.log('[agentic-flow] ✅ AgentDB already patched');
-    return;
-  }
-
-  // Apply patches
   const patches = [
     { from: "from './ReflexionMemory'", to: "from './ReflexionMemory.js'" },
     { from: "from './SkillLibrary'", to: "from './SkillLibrary.js'" },
@@ -72,6 +88,12 @@ function applyPatch() {
     { from: "from './CausalRecall'", to: "from './CausalRecall.js'" },
     { from: "from './NightlyLearner'", to: "from './NightlyLearner.js'" }
   ];
+
+  // Check if already patched
+  if (patches.every(patch => content.includes(patch.to))) {
+    console.log('[agentic-flow] ✅ AgentDB already patched');
+    return;
+  }
 
   let modified = false;
   for (const patch of patches) {
@@ -90,6 +112,8 @@ function applyPatch() {
       console.log('[agentic-flow] ⚠️  Could not write patch (read-only)');
       console.log('[agentic-flow]    This is OK for npx - runtime patch will handle it');
     }
+  } else {
+    console.log('[agentic-flow] ℹ️  AgentDB import patch not needed for this package layout');
   }
 }
 
@@ -99,7 +123,9 @@ function checkNativeModules() {
   let hasSharp = false;
 
   try {
-    require.resolve('better-sqlite3');
+    const Database = require('better-sqlite3');
+    const db = new Database(':memory:');
+    db.close();
     hasBetterSqlite3 = true;
   } catch {}
 

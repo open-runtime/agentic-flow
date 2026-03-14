@@ -15,6 +15,21 @@ import { fileURLToPath } from 'url';
 let patched = false;
 let patchAttempted = false;
 
+function findControllerIndexPath(agentdbPath: string): string | null {
+  const possiblePaths = [
+    join(agentdbPath, 'dist', 'controllers', 'index.js'),
+    join(agentdbPath, 'dist', 'src', 'controllers', 'index.js'),
+  ];
+
+  for (const path of possiblePaths) {
+    if (existsSync(path)) {
+      return path;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Apply AgentDB import fix at runtime
  * Safe to call multiple times - only patches once
@@ -34,10 +49,9 @@ export function applyAgentDBPatch(): boolean {
       return false;
     }
 
-    const controllerIndexPath = join(agentdbPath, 'dist', 'controllers', 'index.js');
-
-    if (!existsSync(controllerIndexPath)) {
-      console.warn(`[AgentDB Patch] Controller index not found: ${controllerIndexPath}`);
+    const controllerIndexPath = findControllerIndexPath(agentdbPath);
+    if (!controllerIndexPath) {
+      console.warn(`[AgentDB Patch] Controller index not found under: ${agentdbPath}`);
       return false;
     }
 
@@ -159,8 +173,8 @@ export function isAgentDBPatchNeeded(): boolean {
   const agentdbPath = findAgentDBPath();
   if (!agentdbPath) return false;
 
-  const controllerIndexPath = join(agentdbPath, 'dist', 'controllers', 'index.js');
-  if (!existsSync(controllerIndexPath)) return false;
+  const controllerIndexPath = findControllerIndexPath(agentdbPath);
+  if (!controllerIndexPath) return false;
 
   const content = readFileSync(controllerIndexPath, 'utf8');
   return !content.includes("from './ReflexionMemory.js'");

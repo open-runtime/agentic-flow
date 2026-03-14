@@ -38,7 +38,7 @@ export interface ReasoningBankConfig {
     confidence_boost: number;
   };
   embeddings: {
-    provider: 'claude' | 'openai';
+    provider: 'claude' | 'openai' | 'voyage';
     model: string;
     dims: number;
     dimensions: number;

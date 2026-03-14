@@ -47,7 +47,7 @@ export interface ReasoningBankConfig {
     confidence_boost: number;
   };
   embeddings: {
-    provider: 'claude' | 'openai';
+    provider: 'claude' | 'openai' | 'voyage';
     model: string;
     dims: number;
     dimensions: number;
@@ -130,13 +130,13 @@ const DEFAULT_CONFIG: ReasoningBankConfig = {
 // Try multiple paths to find config file
 function findConfigPath(): string | null {
   const paths = [
+    // User override: current working directory
+    join(process.cwd(), '.swarm/reasoningbank.yaml'),
+    join(process.cwd(), 'reasoningbank.yaml'),
     // Development: relative to source file
     join(__dirname, '../config/reasoningbank.yaml'),
     // npm package: relative to dist file
-    join(__dirname, '../../config/reasoningbank.yaml'),
-    // User override: current working directory
-    join(process.cwd(), '.swarm/reasoningbank.yaml'),
-    join(process.cwd(), 'reasoningbank.yaml')
+    join(__dirname, '../../config/reasoningbank.yaml')
   ];
 
   for (const path of paths) {

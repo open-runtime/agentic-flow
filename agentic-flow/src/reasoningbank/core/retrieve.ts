@@ -41,7 +41,7 @@ export async function retrieveMemories(
   console.log(`[INFO] Retrieving memories for query: ${query.substring(0, 100)}...`);
 
   // 1. Embed query
-  const queryEmbed = await computeEmbedding(query);
+  const queryEmbed = await computeEmbedding(query, 'query');
 
   // 2. Fetch candidates from database
   const candidates = db.fetchMemoryCandidates({

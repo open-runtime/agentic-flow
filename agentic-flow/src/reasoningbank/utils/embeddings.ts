@@ -1,6 +1,6 @@
 /**
- * Embedding generation for semantic similarity
- * Uses local transformers.js - no API key required!
+ * Embedding generation for semantic similarity.
+ * Supports Voyage embeddings with local transformers.js and hash-based fallbacks.
  */
 
 import { pipeline, env } from '@xenova/transformers';
@@ -11,23 +11,61 @@ import { loadConfig } from './config.js';
 env.backends.onnx.wasm.proxy = false; // Disable ONNX runtime proxy
 env.backends.onnx.wasm.numThreads = 1; // Single thread for stability
 
+type EmbeddingInputType = 'document' | 'query';
+
 let embeddingPipeline: any = null;
+let embeddingPipelineModel: string | null = null;
 let initializationPromise: Promise<void> | null = null;
 const embeddingCache = new Map<string, Float32Array>();
-// MEMORY LEAK FIX: Track TTL timers so they can be cleaned up
 const embeddingTimers = new Map<string, NodeJS.Timeout>();
 
-/**
- * Initialize the embedding pipeline (lazy load)
- * RACE CONDITION FIX: Use promise-based initialization instead of busy-wait
- */
-async function initializeEmbeddings(): Promise<void> {
-  // Already initialized
-  if (embeddingPipeline) return;
+function getEmbeddingSettings(): {
+  provider: string;
+  model: string;
+  dimensions: number;
+  cacheTtlSeconds: number;
+} {
+  const config = loadConfig();
+  const provider = config?.embeddings?.provider || 'local';
+  const model = config?.embeddings?.model || (provider === 'voyage' ? 'voyage-code-3' : 'Xenova/all-MiniLM-L6-v2');
+  const dimensions = config?.embeddings?.dimensions || config?.embeddings?.dims || (provider === 'voyage' ? 2048 : 384);
+  const cacheTtlSeconds = config?.embeddings?.cache_ttl_seconds || 3600;
+  return { provider, model, dimensions, cacheTtlSeconds };
+}
 
-  // Initialization in progress - await existing promise
-  if (initializationPromise) {
+function clearCacheTimer(cacheKey: string): void {
+  const existingTimer = embeddingTimers.get(cacheKey);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    embeddingTimers.delete(cacheKey);
+  }
+}
+
+function scheduleCacheEviction(cacheKey: string, ttlSeconds: number): void {
+  clearCacheTimer(cacheKey);
+  const timerId = setTimeout(() => {
+    embeddingCache.delete(cacheKey);
+    embeddingTimers.delete(cacheKey);
+  }, ttlSeconds * 1000);
+  timerId.unref?.();
+  embeddingTimers.set(cacheKey, timerId);
+}
+
+/**
+ * Initialize the embedding pipeline (lazy load).
+ * Uses promise-based initialization to avoid concurrent races.
+ */
+async function initializeEmbeddings(modelName: string): Promise<void> {
+  if (embeddingPipeline && embeddingPipelineModel === modelName) {
+    return;
+  }
+
+  if (initializationPromise && embeddingPipelineModel === modelName) {
     return initializationPromise;
+  }
+
+  if (embeddingPipelineModel !== modelName) {
+    embeddingPipeline = null;
   }
 
   // Detect npx environment (known transformer initialization issues)
@@ -42,22 +80,24 @@ async function initializeEmbeddings(): Promise<void> {
     return;
   }
 
-  // RACE CONDITION FIX: Create promise for concurrent callers to await
   initializationPromise = (async () => {
-    console.log('[Embeddings] Initializing local embedding model (Xenova/all-MiniLM-L6-v2)...');
+    console.log(`[Embeddings] Initializing local embedding model (${modelName})...`);
     console.log('[Embeddings] First run will download ~23MB model...');
 
     try {
       embeddingPipeline = await pipeline(
         'feature-extraction',
-        'Xenova/all-MiniLM-L6-v2',
-        { quantized: true } // Smaller, faster
+        modelName,
+        { quantized: true }
       );
-      console.log('[Embeddings] Local model ready! (384 dimensions)');
+      embeddingPipelineModel = modelName;
+      console.log('[Embeddings] Local model ready!');
     } catch (error: any) {
       console.error('[Embeddings] Failed to initialize:', error?.message || error);
       console.warn('[Embeddings] Falling back to hash-based embeddings');
-      // Reset promise so retry is possible
+      embeddingPipeline = null;
+      embeddingPipelineModel = null;
+    } finally {
       initializationPromise = null;
     }
   })();
@@ -65,90 +105,147 @@ async function initializeEmbeddings(): Promise<void> {
   return initializationPromise;
 }
 
-/**
- * Compute embedding for text using local model
- */
-export async function computeEmbedding(text: string): Promise<Float32Array> {
-  const config = loadConfig();
+async function fetchVoyageEmbeddings(
+  input: string[],
+  inputType: EmbeddingInputType,
+  model: string,
+  dimensions: number,
+): Promise<Float32Array[]> {
+  const apiKey = process.env.VOYAGE_API_KEY;
+  if (!apiKey) {
+    throw new Error('VOYAGE_API_KEY is not set');
+  }
 
-  // Check cache
-  const cacheKey = `local:${text}`;
+  const response = await fetch('https://api.voyageai.com/v1/embeddings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      input,
+      model,
+      input_type: inputType || undefined,
+      output_dimension: dimensions,
+      output_dtype: 'float',
+      truncation: true,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Voyage API error (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json() as { data: Array<{ embedding: number[] }> };
+  return data.data.map(item => new Float32Array(item.embedding));
+}
+
+/**
+ * Compute embedding for text using the configured provider.
+ */
+export async function computeEmbedding(
+  text: string,
+  inputType: EmbeddingInputType = 'document',
+): Promise<Float32Array> {
+  const { provider, model, dimensions, cacheTtlSeconds } = getEmbeddingSettings();
+
+  const cacheKey = `${provider}:${model}:${dimensions}:${inputType}:${text}`;
   if (embeddingCache.has(cacheKey)) {
     return embeddingCache.get(cacheKey)!;
   }
 
   let embedding: Float32Array;
 
-  // Initialize if needed
-  await initializeEmbeddings();
-
-  if (embeddingPipeline) {
+  if (provider === 'voyage') {
     try {
-      // Use transformers.js for real embeddings
-      const output = await embeddingPipeline(text, {
-        pooling: 'mean',
-        normalize: true
-      });
-      embedding = new Float32Array(output.data);
+      [embedding] = await fetchVoyageEmbeddings([text], inputType, model, dimensions);
     } catch (error: any) {
-      console.error('[Embeddings] Generation failed:', error?.message || error);
-      embedding = hashEmbed(text, 384); // Fallback
+      console.error('[Embeddings] Voyage generation failed:', error?.message || error);
+      embedding = hashEmbed(text, dimensions);
     }
   } else {
-    // Fallback to hash-based embeddings
-    const dims = config?.embeddings?.dimensions || 384;
-    embedding = hashEmbed(text, dims);
+    await initializeEmbeddings(model);
+
+    if (embeddingPipeline) {
+      try {
+        const output = await embeddingPipeline(text, {
+          pooling: 'mean',
+          normalize: true,
+        });
+        embedding = new Float32Array(output.data);
+      } catch (error: any) {
+        console.error('[Embeddings] Generation failed:', error?.message || error);
+        embedding = hashEmbed(text, dimensions);
+      }
+    } else {
+      embedding = hashEmbed(text, dimensions);
+    }
   }
 
-  // MEMORY LEAK FIX: Clear existing timer if key exists
-  const existingTimer = embeddingTimers.get(cacheKey);
-  if (existingTimer) {
-    clearTimeout(existingTimer);
-    embeddingTimers.delete(cacheKey);
-  }
-
-  // Cache with LRU (limit 1000 entries)
-  // PERFORMANCE FIX: Use proper LRU by tracking access order
-  if (embeddingCache.size >= 1000) {
-    // Find and remove oldest entry (first key in iteration order)
+  if (embeddingCache.size >= 1000 && !embeddingCache.has(cacheKey)) {
     const firstKey = embeddingCache.keys().next().value;
     if (firstKey) {
       embeddingCache.delete(firstKey);
-      // Also clear its timer
-      const timer = embeddingTimers.get(firstKey);
-      if (timer) {
-        clearTimeout(timer);
-        embeddingTimers.delete(firstKey);
-      }
+      clearCacheTimer(firstKey);
     }
   }
+
   embeddingCache.set(cacheKey, embedding);
-
-  // Set TTL for cache entry with tracked timer
-  const ttl = config?.embeddings?.cache_ttl_seconds || 3600;
-  const timerId = setTimeout(() => {
-    embeddingCache.delete(cacheKey);
-    embeddingTimers.delete(cacheKey);
-  }, ttl * 1000);
-
-  // MEMORY LEAK FIX: Track timer for cleanup
-  embeddingTimers.set(cacheKey, timerId);
+  scheduleCacheEviction(cacheKey, cacheTtlSeconds);
 
   return embedding;
 }
 
 /**
- * Batch compute embeddings (more efficient)
+ * Batch compute embeddings (more efficient).
  */
-export async function computeEmbeddingBatch(texts: string[]): Promise<Float32Array[]> {
-  return Promise.all(texts.map(text => computeEmbedding(text)));
+export async function computeEmbeddingBatch(
+  texts: string[],
+  inputType: EmbeddingInputType = 'document',
+): Promise<Float32Array[]> {
+  const { provider, model, dimensions, cacheTtlSeconds } = getEmbeddingSettings();
+
+  if (provider === 'voyage') {
+    const uncachedTexts: string[] = [];
+    const uncachedIndexes: number[] = [];
+    const results = new Array<Float32Array>(texts.length);
+
+    for (let index = 0; index < texts.length; index++) {
+      const text = texts[index];
+      const cacheKey = `${provider}:${model}:${dimensions}:${inputType}:${text}`;
+      if (embeddingCache.has(cacheKey)) {
+        results[index] = embeddingCache.get(cacheKey)!;
+      } else {
+        uncachedTexts.push(text);
+        uncachedIndexes.push(index);
+      }
+    }
+
+    if (uncachedTexts.length > 0) {
+      const embeddings = await fetchVoyageEmbeddings(uncachedTexts, inputType, model, dimensions);
+      embeddings.forEach((embedding, batchIndex) => {
+        const resultIndex = uncachedIndexes[batchIndex];
+        const text = texts[resultIndex];
+        const cacheKey = `${provider}:${model}:${dimensions}:${inputType}:${text}`;
+        results[resultIndex] = embedding;
+        embeddingCache.set(cacheKey, embedding);
+        scheduleCacheEviction(cacheKey, cacheTtlSeconds);
+      });
+    }
+
+    return results;
+  }
+
+  return Promise.all(texts.map(text => computeEmbedding(text, inputType)));
 }
 
 /**
- * Get embedding dimensions
+ * Get embedding dimensions.
  */
 export function getEmbeddingDimensions(): number {
-  return 384; // all-MiniLM-L6-v2 uses 384 dimensions
+  const { provider, dimensions } = getEmbeddingSettings();
+  return provider === 'voyage' ? dimensions : 384;
 }
 
 /**
@@ -198,10 +295,9 @@ function normalize(vec: Float32Array): Float32Array {
 
 /**
  * Clear embedding cache
- * MEMORY LEAK FIX: Also clear all TTL timers
+ * Also clear tracked TTL timers.
  */
 export function clearEmbeddingCache(): void {
-  // Clear all timers first to prevent memory leaks
   for (const timer of embeddingTimers.values()) {
     clearTimeout(timer);
   }

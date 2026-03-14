@@ -36,3 +36,15 @@ declare module 'agent-booster' {
     getStats(): { totalOperations: number; avgLatency: number };
   }
 }
+
+declare module 'e2b' {
+  export const Sandbox: {
+    create(options?: any): Promise<any>;
+  };
+}
+
+declare module '@e2b/code-interpreter' {
+  export const Sandbox: {
+    create(options?: any): Promise<any>;
+  };
+}

@@ -157,7 +157,8 @@ async function storeMemories(
 
     // Generate embedding
     const embedding = await computeEmbedding(
-      `${scrubbed.title} ${scrubbed.description} ${scrubbed.content}`
+      `${scrubbed.title} ${scrubbed.description} ${scrubbed.content}`,
+      'document',
     );
 
     // Create memory ID

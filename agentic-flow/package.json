@@ -23,7 +23,8 @@
     "./router": "./dist/router/index.js",
     "./agent-booster": "./dist/agent-booster/index.js",
     "./transport/quic": "./dist/transport/quic.js",
-    "./embeddings": "./dist/embeddings/index.js"
+    "./embeddings": "./dist/embeddings/index.js",
+    "./memory": "./dist/memory/index.js"
   },
   "scripts": {
     "postinstall": "node scripts/postinstall.js || true",
